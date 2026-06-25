@@ -39,6 +39,7 @@
 
 #ifdef HAVE_LIBKRUN
 #  include <libkrun.h>
+#  include <libkrun_init.h>
 #endif
 
 /* This allows us to build even with headers from older libkrun versions.
@@ -57,11 +58,6 @@
 
 /* The minimum amount of RAM for a viable microVM is 128 MB. */
 #define LIBKRUN_MINIMUM_RAM_MIB 128
-
-/* crun dumps the container configuration into this file, which will be read by
- * libkrun to set up the environment for the workload inside the microVM.
- */
-#define KRUN_CONFIG_FILE ".krun_config.json"
 
 /* The presence of this file indicates this is a container intended to be run
  * as a confidential workload inside a SEV-powered TEE.
@@ -85,6 +81,7 @@ struct krun_config
   void *handle;
   void *handle_sev;
   void *handle_awsnitro;
+  void *handle_init;
   bool sev;
   bool awsnitro;
   int32_t ctx_id;
@@ -96,6 +93,8 @@ struct krun_config
   json_object *config_doc;
   json_object *config_tree;
   bool use_passt;
+  char *oci_config_json;
+  size_t oci_config_json_size;
 };
 
 /* libkrun handler.  */
@@ -428,11 +427,86 @@ libkrun_configure_flavor (void *cookie, json_object *config_tree, libcrun_contai
   return 0;
 }
 
+static bool
+libkrun_errmsg_push (void *userdata, KrunStr s)
+{
+  char **buf = userdata;
+  size_t cur = *buf ? strlen (*buf) : 0;
+  char *new;
+  if (s.len > SIZE_MAX - cur - 1)
+    return false;
+  new = realloc (*buf, cur + s.len + 1);
+  if (new == NULL)
+    return false;
+  *buf = new;
+  memcpy (*buf + cur, s.data, s.len);
+  (*buf)[cur + s.len] = '\0';
+  return true;
+}
+
+static int
+libkrun_apply_init_config (struct krun_config *kconf, const char *virtiofs_tag)
+{
+  krun_init_builder_from_oci_json_fn krun_init_builder_from_oci_json;
+  krun_init_builder_build_fn krun_init_builder_build;
+  krun_init_config_apply_fn krun_init_config_apply;
+  krun_init_error_message_fn krun_init_error_message;
+  krun_init_error_destroy_fn krun_init_error_destroy;
+  KrunInitBuilder builder;
+  KrunInitConfig config;
+  KrunInitError init_err = NULL;
+  KrunResult result;
+  KrunStr oci_json = { kconf->oci_config_json, kconf->oci_config_json_size };
+  void *h = kconf->handle_init;
+  char *errmsg = NULL;
+  KrunInitPushStrVtable errbuf_vtable = { 0 };
+  KrunVtableHandle errbuf_writer;
+
+  errbuf_vtable.push = libkrun_errmsg_push;
+  errbuf_writer = KRUN_VTABLE_HANDLE (KRUN_INIT_PUSH_STR_TYPE_TAG, errbuf_vtable, &errmsg);
+
+  krun_init_builder_from_oci_json = dlsym (h, "krun_init_builder_from_oci_json");
+  krun_init_builder_build = dlsym (h, "krun_init_builder_build");
+  krun_init_config_apply = dlsym (h, "krun_init_config_apply");
+  krun_init_error_message = dlsym (h, "krun_init_error_message");
+  krun_init_error_destroy = dlsym (h, "krun_init_error_destroy");
+
+  if (krun_init_builder_from_oci_json == NULL || krun_init_builder_build == NULL
+      || krun_init_config_apply == NULL || krun_init_error_message == NULL
+      || krun_init_error_destroy == NULL)
+    error (EXIT_FAILURE, 0, "could not find required symbols in `libkrun_init.so`: %s", dlerror ());
+
+  builder = krun_init_builder_from_oci_json (oci_json, &init_err);
+  if (init_err != NULL)
+    {
+      krun_init_error_message (init_err, &errbuf_writer);
+      krun_init_error_destroy (init_err);
+      error (EXIT_FAILURE, 0, "could not parse OCI config for krun init: %s", errmsg);
+    }
+
+  config = krun_init_builder_build (&builder);
+
+  result = krun_init_config_apply (config, kconf->handle, kconf->ctx_id,
+                                   KRUN_STR (virtiofs_tag), &init_err);
+  if (result != KRUN_RESULT_SUCCESS)
+    {
+      if (init_err != NULL)
+        {
+          krun_init_error_message (init_err, &errbuf_writer);
+          krun_init_error_destroy (init_err);
+        }
+      error (EXIT_FAILURE, 0, "could not apply krun init configuration: %s",
+             errmsg ? errmsg : "unknown error");
+    }
+
+  return 0;
+}
+
 static int
 libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname, char *const argv[])
 {
   runtime_spec_schema_config_schema *def = container->container_def;
-  int32_t (*krun_set_log_level) (uint32_t level);
+  int32_t (*krun_init_log) (int target_fd, uint32_t level, uint32_t style, uint32_t options);
   int (*krun_start_enter) (uint32_t ctx_id);
   int32_t (*krun_add_virtiofs2) (uint32_t ctx_id, const char *c_tag, const char *c_path, uint64_t shm_size);
   int32_t (*krun_set_root_disk) (uint32_t ctx_id, const char *disk_path);
@@ -441,6 +515,7 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
   int32_t (*krun_set_exec) (uint32_t ctx_id, const char *exec_path,
                             const char *const argv[], const char *const envp[]);
   struct krun_config *kconf = (struct krun_config *) cookie;
+  const char *virtiofs_tag = NULL;
   void *handle;
   int32_t ctx_id, ret;
   libcrun_error_t err;
@@ -460,24 +535,35 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
   handle = kconf->handle;
   ctx_id = kconf->ctx_id;
 
-  krun_set_log_level = dlsym (handle, "krun_set_log_level");
+  krun_init_log = dlsym (handle, "krun_init_log");
   krun_start_enter = dlsym (handle, "krun_start_enter");
-  if (krun_set_log_level == NULL || krun_start_enter == NULL)
+  if (krun_init_log == NULL || krun_start_enter == NULL)
     error (EXIT_FAILURE, 0, "could not find symbol in the krun library");
 
   /* Set log level according to crun's verbosity. */
   switch (libcrun_get_verbosity ())
     {
     case LIBCRUN_VERBOSITY_DEBUG:
-      krun_set_log_level (KRUN_LOG_LEVEL_DEBUG);
+      krun_init_log (KRUN_LOG_TARGET_DEFAULT, KRUN_LOG_LEVEL_DEBUG, KRUN_LOG_STYLE_NEVER, 0);
       break;
     case LIBCRUN_VERBOSITY_WARNING:
-      krun_set_log_level (KRUN_LOG_LEVEL_WARN);
+      krun_init_log (KRUN_LOG_TARGET_DEFAULT, KRUN_LOG_LEVEL_WARN, KRUN_LOG_STYLE_NEVER, 0);
       break;
     default:
-      krun_set_log_level (KRUN_LOG_LEVEL_ERROR);
+      krun_init_log (KRUN_LOG_TARGET_DEFAULT, KRUN_LOG_LEVEL_ERROR, KRUN_LOG_STYLE_NEVER, 0);
       break;
     }
+
+  {
+    int32_t (*krun_add_virtio_console_default) (uint32_t ctx_id, int input_fd, int output_fd, int err_fd);
+    krun_add_virtio_console_default = dlsym (handle, "krun_add_virtio_console_default");
+    if (krun_add_virtio_console_default == NULL)
+      error (EXIT_FAILURE, 0, "could not find symbol `krun_add_virtio_console_default` in the krun library");
+
+    ret = krun_add_virtio_console_default (ctx_id, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
+    if (UNLIKELY (ret < 0))
+      error (EXIT_FAILURE, -ret, "could not configure virtio console");
+  }
 
   if (kconf->sev)
     {
@@ -498,7 +584,6 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
     {
       json_object *val_virtiofs_tag = NULL;
       json_object *val_virtiofs_shm_size = NULL;
-      const char *virtiofs_tag = NULL;
       // Default to a conservative DAX size of 512MB, just like krun_set_root() does.
       uint64_t virtiofs_shm_size = 512 * 1024 * 1024ULL;
 
@@ -542,6 +627,14 @@ libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname
                            (const char *const *) def->process->env);
       if (UNLIKELY (ret < 0))
         error (EXIT_FAILURE, -ret, "could not set enclave execution arguments");
+    }
+  else if (! kconf->sev)
+    {
+      /* Standard (non-TEE) path: use libkrun_init to inject the PID-1 init
+         binary and its configuration as overlay files on the rootfs. */
+      ret = libkrun_apply_init_config (kconf, virtiofs_tag);
+      if (UNLIKELY (ret < 0))
+        error (EXIT_FAILURE, 0, "could not apply krun init configuration");
     }
 
   ret = libkrun_configure_vm (ctx_id, handle, kconf, container, &err);
@@ -671,8 +764,7 @@ libkrun_configure_container (void *cookie, enum handler_configure_phase phase,
     {
       cleanup_free char *origin_config_path = NULL;
       cleanup_free char *state_dir = NULL;
-      cleanup_free char *config = NULL;
-      cleanup_close int fd = -1;
+      char *config = NULL;
       size_t config_size;
 
       ret = libcrun_get_state_directory (&state_dir, context->state_root, context->id, err);
@@ -687,15 +779,9 @@ libkrun_configure_container (void *cookie, enum handler_configure_phase phase,
       if (UNLIKELY (ret < 0))
         return ret;
 
-      /* CVE-2025-24965: the content below rootfs cannot be trusted because it is controlled by the user.  We
-         must ensure the file is opened below the rootfs directory.  */
-      fd = safe_openat (rootfsfd, rootfs, KRUN_CONFIG_FILE, WRITE_FILE_DEFAULT_FLAGS | O_NOFOLLOW, S_IRUSR | S_IRGRP | S_IROTH, err);
-      if (UNLIKELY (fd < 0))
-        return fd;
-
-      ret = safe_write (fd, KRUN_CONFIG_FILE, config, config_size, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
+      /* Save the OCI config for later use by krun_init_config_apply().  */
+      kconf->oci_config_json = config;
+      kconf->oci_config_json_size = config_size;
 
       ret = libkrun_read_vm_config (kconf, rootfsfd, rootfs, err);
       if (UNLIKELY (ret < 0))
@@ -790,9 +876,10 @@ libkrun_load (void **cookie, libcrun_error_t *err)
 {
   int32_t ret;
   struct krun_config *kconf;
-  const char *libkrun_so = "libkrun.so.1";
-  const char *libkrun_sev_so = "libkrun-sev.so.1";
-  const char *libkrun_awsnitro_so = "libkrun-awsnitro.so.1";
+  const char *libkrun_so = "libkrun.so.2";
+  const char *libkrun_sev_so = "libkrun-sev.so.2";
+  const char *libkrun_awsnitro_so = "libkrun-awsnitro.so.2";
+  const char *libkrun_init_so = "libkrun_init.so";
 
   kconf = malloc (sizeof (struct krun_config));
   if (kconf == NULL)
@@ -807,6 +894,21 @@ libkrun_load (void **cookie, libcrun_error_t *err)
     {
       free (kconf);
       return crun_make_error (err, 0, "failed to open `%s`, `%s`, and `%s` for krun_config: %s", libkrun_so, libkrun_sev_so, libkrun_awsnitro_so, dlerror ());
+    }
+
+  /* libkrun_init provides the PID-1 init binary and configuration injection.
+     It is required for the standard (non-TEE) path. */
+  kconf->handle_init = dlopen (libkrun_init_so, RTLD_NOW);
+  if (kconf->handle_init == NULL && kconf->handle != NULL)
+    {
+      if (kconf->handle)
+        dlclose (kconf->handle);
+      if (kconf->handle_sev)
+        dlclose (kconf->handle_sev);
+      if (kconf->handle_awsnitro)
+        dlclose (kconf->handle_awsnitro);
+      free (kconf);
+      return crun_make_error (err, 0, "failed to open `%s`: %s", libkrun_init_so, dlerror ());
     }
 
   kconf->sev = false;
@@ -850,6 +952,8 @@ error:
     dlclose (kconf->handle_sev);
   if (kconf->handle_awsnitro)
     dlclose (kconf->handle_awsnitro);
+  if (kconf->handle_init)
+    dlclose (kconf->handle_init);
   free (kconf);
   return ret;
 }
@@ -880,6 +984,13 @@ libkrun_unload (void *cookie, libcrun_error_t *err)
           if (UNLIKELY (r != 0))
             return crun_make_error (err, 0, "could not unload handle_awsnitro: `%s`", dlerror ());
         }
+      if (kconf->handle_init != NULL)
+        {
+          r = dlclose (kconf->handle_init);
+          if (UNLIKELY (r != 0))
+            return crun_make_error (err, 0, "could not unload handle_init: `%s`", dlerror ());
+        }
+      free (kconf->oci_config_json);
       free (kconf);
     }
   return 0;
